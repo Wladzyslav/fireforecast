@@ -69,7 +69,6 @@ def build_h3_spatiotemporal_dataset(n_snapshots: int = 180, seq_len: int = 14, h
     h3_set = set()
     for lat, lon in anchor_coords:
         center_h3 = latlon_to_h3(lat, lon, res=h3_res)
-        # Берем k=2 кольца вокруг каждого опорного центра (19 гексагонов на кластер)
         for nb in get_h3_neighbors(center_h3, k=2):
             h3_set.add(nb)
 
@@ -85,10 +84,10 @@ def build_h3_spatiotemporal_dataset(n_snapshots: int = 180, seq_len: int = 14, h
     Lap_snapshots = []
 
     for snap in range(n_snapshots):
-        # Сезонный и региональный фон для текущего временного среза
+        # Сезонный и региональный фон для текущего временного среза (векторы длины N)
         season_phase = 2.0 * np.pi * (snap / n_snapshots)
         base_temp = 21.0 + 9.0 * np.sin(season_phase) - 0.12 * np.abs(coords[:, 0] - 25.0)
-        base_rh = 58.0 - 16.0 * np.sin(season_phase)
+        base_rh = 58.0 - 16.0 * np.sin(season_phase) + 0.15 * np.abs(coords[:, 0] - 25.0)
 
         # Направление и скорость регионального ветра на момент прогноза
         wind_dir_now = (180.0 + 60.0 * np.cos(season_phase) + np.random.normal(0, 25.0, N)) % 360.0
@@ -103,9 +102,16 @@ def build_h3_spatiotemporal_dataset(n_snapshots: int = 180, seq_len: int = 14, h
             # Генерация 14-дневного метеопрофиля с автокорреляцией (засушливые волны)
             drought_wave = np.random.normal(0.0, 4.5)
             temp_series = base_temp[i] + drought_wave + np.cumsum(np.random.normal(0.05, 0.9, seq_len))
-            rh_series = np.clip(base_rh[i] - 1.8 * drought_wave - np.cumsum(np.random.normal(0.1, 2.2, seq_len)), 12.0, 98.0)
-            precip_series = np.where(np.random.rand(seq_len) < (0.28 if drought_wave < 0 else 0.08),
-                                     np.random.exponential(5.0, seq_len), 0.0)
+            rh_series = np.clip(
+                base_rh[i] - 1.8 * drought_wave - np.cumsum(np.random.normal(0.1, 2.2, seq_len)),
+                12.0,
+                98.0,
+            )
+            precip_series = np.where(
+                np.random.rand(seq_len) < (0.28 if drought_wave < 0 else 0.08),
+                np.random.exponential(5.0, seq_len),
+                0.0,
+            )
             wind_series = np.clip(wind_spd_now[i] + np.random.normal(0.0, 1.5, seq_len), 0.5, 22.0)
             dir_series = (wind_dir_now[i] + np.random.normal(0.0, 15.0, seq_len)) % 360.0
 
@@ -129,7 +135,7 @@ def build_h3_spatiotemporal_dataset(n_snapshots: int = 180, seq_len: int = 14, h
         spatial_hazard = adj_adv @ local_hazard
         total_hazard = 0.65 * local_hazard + 0.35 * spatial_hazard
 
-        # Вероятность пожара по логистической функции с реалистичным дисбалансом (~18% положительных)
+        # Вероятность пожара по логистической функции с реалистичным дисбалансом
         logits_true = 1.45 * (total_hazard - np.percentile(total_hazard, 78)) + np.random.normal(0, 0.45, N)
         probs_true = 1.0 / (1.0 + np.exp(-logits_true))
         y_snap = (np.random.rand(N) < probs_true).astype(np.float32)
@@ -146,7 +152,6 @@ def build_h3_spatiotemporal_dataset(n_snapshots: int = 180, seq_len: int = 14, h
         "Adj": np.array(Adj_snapshots, dtype=np.float32),   # (S, N, N)
         "Lap": np.array(Lap_snapshots, dtype=np.float32),   # (S, N, N)
     }
-
 def compute_ece(y_true: np.ndarray, y_prob: np.ndarray, n_bins: int = 10) -> float:
     """Expected Calibration Error (ECE) — оценка калибровки вероятностей модели."""
     bins = np.linspace(0.0, 1.0, n_bins + 1)
@@ -207,7 +212,7 @@ def train_and_benchmark():
             y_t = torch.tensor(Y_all[s_idx], device=device)
             adj_t = torch.tensor(Adj_all[s_idx], device=device)
             lap_t = torch.tensor(Lap_all[s_idx], device=device)
-            fwi_last = x_t[:, -1, 9]  # нормированный FWI последнего дня
+            fwi_last = x_t[:, -1, 9]
 
             optimizer.zero_grad()
             logits, log_var, _ = model(x_t, adj_t)
@@ -302,6 +307,7 @@ def train_and_benchmark():
 
     # 6. Сохранение артефактов для app.py и streamlit.app
     torch.save({
+        "model_version": "H3-PI-STGCN-v2",
         "model_state_dict": model.state_dict(),
         "in_features": F_dim,
         "hidden_dim": 48,
@@ -325,5 +331,3 @@ def train_and_benchmark():
 
 if __name__ == "__main__":
     train_and_benchmark()
-
-
