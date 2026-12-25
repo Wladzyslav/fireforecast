@@ -49,7 +49,16 @@ REGIONS = {
 
 @st.cache_resource(show_spinner=False)
 def load_or_train_system():
-    if not (os.path.exists("st_fire_model.pth") and os.path.exists("st_scalers.pkl") and os.path.exists("benchmark.json")):
+    need_train = True
+    if os.path.exists("st_fire_model.pth") and os.path.exists("st_scalers.pkl") and os.path.exists("benchmark.json"):
+        try:
+            ckpt_check = torch.load("st_fire_model.pth", map_location="cpu", weights_only=False)
+            if isinstance(ckpt_check, dict) and ckpt_check.get("model_version") == "H3-PI-STGCN-v2":
+                need_train = False
+        except Exception:
+            need_train = True
+
+    if need_train:
         train_and_benchmark()
 
     ckpt = torch.load("st_fire_model.pth", map_location="cpu", weights_only=False)
@@ -96,7 +105,7 @@ def fetch_region_h3_weather(center_lat: float, center_lon: float, k_ring: int = 
                 "temp_max": daily["temperature_2m_max"][-seq_len:],
                 "humidity_min": daily["relative_humidity_2m_min"][-seq_len:],
                 "precip_sum": daily["precipitation_sum"][-seq_len:],
-                "wind_max": np.array(daily["wind_speed_10m_max"][-seq_len:]) / 3.6,  # км/ч -> м/с
+                "wind_max": np.array(daily["wind_speed_10m_max"][-seq_len:]) / 3.6,
                 "wind_dir": daily["wind_direction_10m_dominant"][-seq_len:],
             }).ffill().bfill()
             weather_dfs[h_code] = df
@@ -185,7 +194,6 @@ for i, h_code in enumerate(h3_list):
     epist = float(pred_res["epistemic_std"][i])
     aleat = float(pred_res["aleatoric_std"][i])
 
-    # Цвет ячейки RGBA для PyDeck в зависимости от вероятности пожара
     r_col = int(np.clip(255 * min(prob * 1.8, 1.0), 40, 255))
     g_col = int(np.clip(255 * (1.0 - prob), 30, 210))
     b_col = 40
@@ -222,6 +230,7 @@ k1.metric("Макс. риск в кластере", f"{max_risk * 100:.1f}%", f"
 k2.metric("Средний риск по региону", f"{mean_risk * 100:.1f}%", f"Гексагонов: {N}")
 k3.metric("Опасных ячеек (p ≥ 0.5)", f"{high_risk_cnt} из {N}", "Требуют мониторинга")
 k4.metric("Ширина конформного интервала", f"±{mean_width * 50:.1f}%", f"q_hat = {predictor.q_hat:.3f}")
+
 tab1, tab2, tab3, tab4 = st.tabs([
     "🗺️ 3D-карта Uber H3 и интервалы риска",
     "🔍 Explainable AI (XAI по дням и факторам)",
@@ -277,7 +286,6 @@ with tab2:
 
     c_xai1, c_xai2 = st.columns(2)
 
-    # 1. Веса Temporal Self-Attention по 14 дням
     with c_xai1:
         attn_weights = pred_res["time_attn"][node_idx]
         days_labels = [f"День -{seq_len - 1 - d}" if d < seq_len - 1 else "Сегодня (t)" for d in range(seq_len)]
@@ -294,7 +302,6 @@ with tab2:
         )
         st.plotly_chart(fig_time, use_container_width=True)
 
-    # 2. Градиентная чувствительность (Input * Gradient) по 10 физическим факторам
     with c_xai2:
         feat_imp = predictor.explain_hex_features(x_torch, adj_torch, node_idx)
         fig_feat = go.Figure(go.Bar(
@@ -310,7 +317,6 @@ with tab2:
         )
         st.plotly_chart(fig_feat, use_container_width=True)
 
-    # 3. Вклад соседних гексагонов через матрицу ветровой адвекции
     st.markdown("#### Пространственный приток пожарной опасности от смежных ячеек H3 (ветровая адвекция)")
     infl_weights = adj_adv[node_idx]
     neigh_rows = []
@@ -349,21 +355,6 @@ with tab3:
 
 with tab4:
     st.subheader("Математическая постановка задачи и нейро-физическая архитектура")
-    st.markdown(r"""
-**1. Анизотропный оператор ветровой адвекции на дискретной гексагональной сетке Uber H3:**
-Для каждого гексагона $h_i \in \mathcal{V}$ и его соседей $h_j \in \mathcal{N}_k(h_i)$ вес направленного переноса определяется с учётом геодезического расстояния $d_{ij}$ и косинуса угла между направлением ветрового потока $\theta_{\text{flow}}(i)$ и начальным азимутом $\psi_{ij}$ на ячейку $h_j$:
-$$W_{ij}^{\text{adv}}(t) = \exp\!\left(-\frac{d_{ij}^2}{2\sigma_d^2}\right) \cdot \exp\!\left(\kappa_w \frac{\|\vec{u}_i(t)\|}{u_0} \cos(\theta_{\text{flow}}(i, t) - \psi_{ij})\right)$$
-
-**2. Составная физически-информированная функция потерь (`PhysicsInformedWildfireLoss`):**
-$$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{Focal-Aleatoric}}(\hat{p}, \hat{\sigma}_{\text{aleat}}^2, y) + \lambda_{\text{lap}} \frac{1}{|\mathcal{V}|} \hat{\mathbf{p}}^T \mathbf{L}_{\text{iso}} \hat{\mathbf{p}} + \lambda_{\text{phys}} \frac{1}{|\mathcal{V}|} \sum_{i \in \mathcal{V}} \text{ReLU}(\text{FWI}_i - \tau_{\text{crit}}) \cdot \text{ReLU}(p_{\min} - \hat{p}_i)$$
-где $\mathbf{L}_{\text{iso}} = \mathbf{D} - \mathbf{W}_{\text{iso}}$ — графовый лапласиан гексагональной решётки, подавляющий нефизичные пространственные осцилляции риска, а третье слагаемое обеспечивает монотонную согласованность с индексом пожарной погоды $\text{FWI}$.
-
-**3. Гарантированное конформное покрытие (Split Conformal Prediction):**
-На калибровочной выборке $\mathcal{D}_{\text{cal}}$ вычисляются оценки неконформности $s_i = |y_i - \hat{p}_i|$ и квантиль $\hat{q}_{1-\alpha} = \text{Quantile}\!\left(\{s_i\}, \frac{\lceil (n+1)(1-\alpha) \rceil}{n}\right)$, что обеспечивает конечномерную гарантию покрытия:
-$$\mathbb{P}\!\left(y_{\text{new}} \in \left[\max(0, \hat{p}_{\text{new}} - \Delta_i),\, \min(1, \hat{p}_{\text{new}} + \Delta_i)\right]\right) \ge 1 - \alpha, \quad \Delta_i = \max\!\left(\hat{q}_{1-\alpha},\, 1.96\sqrt{\hat{\sigma}_{\text{epist}, i}^2 + \hat{\sigma}_{\text{aleat}, i}^2}\right).$$
-""")
-
-
-
+    st.markdown(r"")
 
 
